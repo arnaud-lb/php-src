@@ -6074,7 +6074,7 @@ static void zend_compile_static_call(znode *result, zend_ast *ast, uint32_t type
 }
 /* }}} */
 
-static void zend_compile_class_decl(znode *result, const zend_ast *ast, bool toplevel);
+ZEND_ATTRIBUTE_NODISCARD static zend_result zend_compile_class_decl(znode *result, const zend_ast *ast, bool toplevel);
 
 static void zend_compile_new(znode *result, zend_ast *ast) /* {{{ */
 {
@@ -6086,7 +6086,9 @@ static void zend_compile_new(znode *result, zend_ast *ast) /* {{{ */
 
 	if (class_ast->kind == ZEND_AST_CLASS) {
 		/* anon class declaration */
-		zend_compile_class_decl(&class_node, class_ast, false);
+		if (zend_compile_class_decl(&class_node, class_ast, false) == FAILURE) {
+			zend_compile_error_bailout();
+		}
 	} else {
 		if (zend_compile_class_ref(&class_node, class_ast, ZEND_FETCH_CLASS_EXCEPTION) == FAILURE) {
 			zend_compile_error_bailout();
@@ -8395,7 +8397,7 @@ static bool zend_is_valid_default_value(zend_type type, zval *value)
 	return false;
 }
 
-static void zend_compile_attributes(
+ZEND_ATTRIBUTE_NODISCARD static zend_result zend_compile_attributes(
 	HashTable **attributes, zend_ast *ast, uint32_t offset, uint32_t target, uint32_t promoted
 ) /* {{{ */ {
 	zend_attribute *attr;
@@ -8418,13 +8420,14 @@ static void zend_compile_attributes(
 
 			if (el->child[1] &&
 			    el->child[1]->kind == ZEND_AST_CALLABLE_CONVERT) {
-			    zend_error_noreturn(E_COMPILE_ERROR,
+			    zend_error_unwind(E_COMPILE_ERROR,
 			        "Cannot create Closure as attribute argument");
+			    return FAILURE;
 			}
 
 			zend_string *name = zend_resolve_class_name_ast(el->child[0]);
 			if (!name) {
-				zend_compile_error_bailout();
+				return FAILURE;
 			}
 			zend_string *lcname = zend_string_tolower_ex(name, false);
 			zend_ast_list *args = el->child[1] ? zend_ast_get_list(el->child[1]) : NULL;
@@ -8456,8 +8459,9 @@ static void zend_compile_attributes(
 					zend_ast *arg_ast = *arg_ast_ptr;
 
 					if (arg_ast->kind == ZEND_AST_UNPACK) {
-						zend_error_noreturn(E_COMPILE_ERROR,
+						zend_error_unwind(E_COMPILE_ERROR,
 							"Cannot use unpacking in attribute argument list");
+						return FAILURE;
 					}
 
 					if (arg_ast->kind == ZEND_AST_NAMED_ARG) {
@@ -8468,13 +8472,15 @@ static void zend_compile_attributes(
 						for (uint32_t k = 0; k < j; k++) {
 							if (attr->args[k].name &&
 									zend_string_equals(attr->args[k].name, attr->args[j].name)) {
-								zend_error_noreturn(E_COMPILE_ERROR, "Duplicate named parameter $%pS",
+								zend_error_unwind(E_COMPILE_ERROR, "Duplicate named parameter $%pS",
 									attr->args[j].name);
+								return FAILURE;
 							}
 						}
 					} else if (uses_named_args) {
-						zend_error_noreturn(E_COMPILE_ERROR,
+						zend_error_unwind(E_COMPILE_ERROR,
 							"Cannot use positional argument after named argument");
+						return FAILURE;
 					}
 
 					zend_const_expr_to_zval(
@@ -8504,16 +8510,18 @@ static void zend_compile_attributes(
 					zend_string *location = zend_get_attribute_target_names(target);
 					zend_string *allowed = zend_get_attribute_target_names(config->flags);
 
-					zend_error_noreturn(E_ERROR, "Attribute \"%pS\" cannot target %pS (allowed targets: %pS)",
+					zend_error_unwind(E_ERROR, "Attribute \"%pS\" cannot target %pS (allowed targets: %pS)",
 						attr->name, location, allowed
 					);
+					return FAILURE;
 				}
 				run_validator = false;
 			}
 
 			if (!(config->flags & ZEND_ATTRIBUTE_IS_REPEATABLE)) {
 				if (zend_is_attribute_repeated(*attributes, attr)) {
-					zend_error_noreturn(E_ERROR, "Attribute \"%pS\" must not be repeated", attr->name);
+					zend_error_unwind(E_ERROR, "Attribute \"%pS\" must not be repeated", attr->name);
+					return FAILURE;
 				}
 			}
 
@@ -8522,7 +8530,8 @@ static void zend_compile_attributes(
 				zend_string *error = config->validator(attr, target, CG(active_class_entry));
 				if (error != NULL) {
 					if (delayed_target_validation == NULL) {
-						zend_error_noreturn(E_COMPILE_ERROR, "%pS", error);
+						zend_error_unwind(E_COMPILE_ERROR, "%pS", error);
+						return FAILURE;
 					} else {
 						attr->validation_error = error;
 					}
@@ -8530,10 +8539,12 @@ static void zend_compile_attributes(
 			}
 		} ZEND_HASH_FOREACH_END();
 	}
+
+	return SUCCESS;
 }
 /* }}} */
 
-static void zend_compile_property_hooks(
+ZEND_ATTRIBUTE_NODISCARD static zend_result zend_compile_property_hooks(
 		zend_property_info *prop_info, zend_string *prop_name,
 		zend_ast *prop_type_ast, const zend_ast_list *hooks);
 
@@ -8732,10 +8743,11 @@ static void zend_compile_params(zend_ast *ast, zend_ast *return_type_ast, uint32
 		arg_info->doc_comment = doc_comment_ast ? zend_string_copy(zend_ast_get_str(doc_comment_ast)) : NULL;
 
 		if (attributes_ast) {
-			zend_compile_attributes(
-				&op_array->attributes, attributes_ast, i + 1, ZEND_ATTRIBUTE_TARGET_PARAMETER,
-				is_promoted ? ZEND_ATTRIBUTE_TARGET_PROPERTY : 0
-			);
+			if (zend_compile_attributes(
+					&op_array->attributes, attributes_ast, i + 1, ZEND_ATTRIBUTE_TARGET_PARAMETER,
+					is_promoted ? ZEND_ATTRIBUTE_TARGET_PROPERTY : 0) == FAILURE) {
+				zend_compile_error_bailout();
+			}
 		}
 
 		bool forced_allow_nullable = false;
@@ -8873,11 +8885,16 @@ static void zend_compile_params(zend_ast *ast, zend_ast *return_type_ast, uint32
 				doc_comment, type);
 			if (hooks_ast) {
 				const zend_ast_list *hooks = zend_ast_get_list(hooks_ast);
-				zend_compile_property_hooks(prop, name, type_ast, hooks);
+				if (zend_compile_property_hooks(prop, name, type_ast, hooks) == FAILURE) {
+					zend_compile_error_bailout();
+				}
 			}
 			if (attributes_ast) {
-				zend_compile_attributes(
-					&prop->attributes, attributes_ast, 0, ZEND_ATTRIBUTE_TARGET_PROPERTY, ZEND_ATTRIBUTE_TARGET_PARAMETER);
+				if (zend_compile_attributes(
+						&prop->attributes, attributes_ast, 0, ZEND_ATTRIBUTE_TARGET_PROPERTY,
+						ZEND_ATTRIBUTE_TARGET_PARAMETER) == FAILURE) {
+					zend_compile_error_bailout();
+				}
 
 				zend_attribute *override_attribute = zend_get_attribute_str(prop->attributes, "override", sizeof("override")-1);
 				if (override_attribute) {
@@ -9416,7 +9433,9 @@ static zend_op_array *zend_compile_func_decl_ex(
 			target = ZEND_ATTRIBUTE_TARGET_METHOD;
 		}
 
-		zend_compile_attributes(&op_array->attributes, decl->child[4], 0, target, 0);
+		if (zend_compile_attributes(&op_array->attributes, decl->child[4], 0, target, 0) == FAILURE) {
+			zend_compile_error_bailout();
+		}
 
 		const zend_attribute *override_attribute = zend_get_attribute_str(
 			op_array->attributes,
@@ -9590,18 +9609,20 @@ zend_property_hook_kind zend_get_property_hook_kind_from_name(const zend_string 
 	}
 }
 
-static void zend_compile_property_hooks(
+ZEND_ATTRIBUTE_NODISCARD static zend_result zend_compile_property_hooks(
 		zend_property_info *prop_info, zend_string *prop_name,
 		zend_ast *prop_type_ast, const zend_ast_list *hooks)
 {
 	zend_class_entry *ce = CG(active_class_entry);
 
 	if (prop_info->flags & ZEND_ACC_READONLY) {
-		zend_error_noreturn(E_COMPILE_ERROR, "Hooked properties cannot be readonly");
+		zend_error_unwind(E_COMPILE_ERROR, "Hooked properties cannot be readonly");
+		return FAILURE;
 	}
 
 	if (hooks->children == 0) {
-		zend_error_noreturn(E_COMPILE_ERROR, "Property hook list must not be empty");
+		zend_error_unwind(E_COMPILE_ERROR, "Property hook list must not be empty");
+		return FAILURE;
 	}
 
 	for (uint32_t i = 0; i < hooks->children; i++) {
@@ -9618,34 +9639,41 @@ static void zend_compile_property_hooks(
 		hook->flags |= hook_visibility;
 
 		if (prop_info->flags & ZEND_ACC_STATIC) {
-			zend_error_noreturn(E_COMPILE_ERROR, "Cannot declare hooks for static property");
+			zend_error_unwind(E_COMPILE_ERROR, "Cannot declare hooks for static property");
+			return FAILURE;
 		}
 		if ((hook->flags & ZEND_ACC_FINAL) && (hook->flags & ZEND_ACC_PRIVATE)) {
-			zend_error_noreturn(E_COMPILE_ERROR, "Property hook cannot be both final and private");
+			zend_error_unwind(E_COMPILE_ERROR, "Property hook cannot be both final and private");
+			return FAILURE;
 		}
 		if ((ce->ce_flags & ZEND_ACC_INTERFACE)
 		 || ((prop_info->flags & ZEND_ACC_ABSTRACT) && !stmt_ast)) {
 			hook->flags |= ZEND_ACC_ABSTRACT;
 
 			if (stmt_ast) {
-				zend_error_noreturn(E_COMPILE_ERROR, "Abstract property hook cannot have body");
+				zend_error_unwind(E_COMPILE_ERROR, "Abstract property hook cannot have body");
+				return FAILURE;
 			}
 			if (hook->flags & ZEND_ACC_PRIVATE) {
-				zend_error_noreturn(E_COMPILE_ERROR,
+				zend_error_unwind(E_COMPILE_ERROR,
 					"Property hook cannot be both abstract and private");
+				return FAILURE;
 			}
 			if (hook->flags & ZEND_ACC_FINAL) {
-				zend_error_noreturn(E_COMPILE_ERROR, "Property hook cannot be both abstract and final");
+				zend_error_unwind(E_COMPILE_ERROR, "Property hook cannot be both abstract and final");
+				return FAILURE;
 			}
 		} else if (!stmt_ast) {
-			zend_error_noreturn(E_COMPILE_ERROR, "Non-abstract property hook must have a body");
+			zend_error_unwind(E_COMPILE_ERROR, "Non-abstract property hook must have a body");
+			return FAILURE;
 		}
 
 		zend_property_hook_kind hook_kind = zend_get_property_hook_kind_from_name(name);
 		if (hook_kind == (zend_property_hook_kind)-1) {
-			zend_error_noreturn(E_COMPILE_ERROR,
+			zend_error_unwind(E_COMPILE_ERROR,
 				"Unknown hook \"%pS\" for property %pS::$%pS, expected \"get\" or \"set\"",
 				name, ce->name, prop_name);
+			return FAILURE;
 		}
 
 		if (stmt_ast && stmt_ast->kind == ZEND_AST_PROPERTY_HOOK_SHORT_BODY) {
@@ -9666,8 +9694,9 @@ static void zend_compile_property_hooks(
 
 		if (hook_kind == ZEND_PROPERTY_HOOK_GET) {
 			if (hook->child[0]) {
-				zend_error_noreturn(E_COMPILE_ERROR, "get hook of property %pS::$%pS must not have a parameter list",
+				zend_error_unwind(E_COMPILE_ERROR, "get hook of property %pS::$%pS must not have a parameter list",
 					ce->name, prop_name);
+				return FAILURE;
 			}
 
 			hook->child[0] = zend_ast_create_list(0, ZEND_AST_PARAM_LIST);
@@ -9678,21 +9707,25 @@ static void zend_compile_property_hooks(
 			if (hook->child[0]) {
 				const zend_ast_list *param_list = zend_ast_get_list(hook->child[0]);
 				if (param_list->children != 1) {
-					zend_error_noreturn(E_COMPILE_ERROR, "%pS hook of property %pS::$%pS must accept exactly one parameters",
+					zend_error_unwind(E_COMPILE_ERROR, "%pS hook of property %pS::$%pS must accept exactly one parameters",
 						name, ce->name, prop_name);
+					return FAILURE;
 				}
 				const zend_ast *value_param_ast = param_list->child[0];
 				if (value_param_ast->attr & ZEND_PARAM_REF) {
-					zend_error_noreturn(E_COMPILE_ERROR, "Parameter $%pS of %pS hook %pS::$%pS must not be pass-by-reference",
+					zend_error_unwind(E_COMPILE_ERROR, "Parameter $%pS of %pS hook %pS::$%pS must not be pass-by-reference",
 						zend_ast_get_str(value_param_ast->child[1]), name, ce->name, prop_name);
+					return FAILURE;
 				}
 				if (value_param_ast->attr & ZEND_PARAM_VARIADIC) {
-					zend_error_noreturn(E_COMPILE_ERROR, "Parameter $%pS of %pS hook %pS::$%pS must not be variadic",
+					zend_error_unwind(E_COMPILE_ERROR, "Parameter $%pS of %pS hook %pS::$%pS must not be variadic",
 						zend_ast_get_str(value_param_ast->child[1]), name, ce->name, prop_name);
+					return FAILURE;
 				}
 				if (value_param_ast->child[2]) {
-					zend_error_noreturn(E_COMPILE_ERROR, "Parameter $%pS of %pS hook %pS::$%pS must not have a default value",
+					zend_error_unwind(E_COMPILE_ERROR, "Parameter $%pS of %pS hook %pS::$%pS must not have a default value",
 						zend_ast_get_str(value_param_ast->child[1]), name, ce->name, prop_name);
+					return FAILURE;
 				}
 				if ((prop_type_ast != NULL) != (value_param_ast->child[0] != NULL)) {
 					zend_hooked_property_variance_error_ex(zend_ast_get_str(value_param_ast->child[1]), ce->name, prop_info->name);
@@ -9726,8 +9759,9 @@ static void zend_compile_property_hooks(
 		}
 
 		if (prop_info->hooks[hook_kind]) {
-			zend_error_noreturn(E_COMPILE_ERROR,
+			zend_error_unwind(E_COMPILE_ERROR,
 				"Cannot redeclare property hook \"%pS\"", name);
+			return FAILURE;
 		}
 		prop_info->hooks[hook_kind] = func;
 
@@ -9768,33 +9802,40 @@ static void zend_compile_property_hooks(
 	if (!prop_info->ce->parent_name) {
 		zend_verify_hooked_property(ce, prop_info, prop_name);
 	}
+
+	return SUCCESS;
 }
 
-static void zend_compile_prop_decl(zend_ast *ast, zend_ast *type_ast, uint32_t flags, zend_ast *attr_ast) /* {{{ */
+ZEND_ATTRIBUTE_NODISCARD static zend_result zend_compile_prop_decl(zend_ast *ast, zend_ast *type_ast, uint32_t flags, zend_ast *attr_ast) /* {{{ */
 {
 	const zend_ast_list *list = zend_ast_get_list(ast);
 	zend_class_entry *ce = CG(active_class_entry);
 	uint32_t i, children = list->children;
 
 	if (ce->ce_flags & ZEND_ACC_ENUM) {
-		zend_error_noreturn(E_COMPILE_ERROR, "Enum %pS cannot include properties", ce->name);
+		zend_error_unwind(E_COMPILE_ERROR, "Enum %pS cannot include properties", ce->name);
+		return FAILURE;
 	}
 
 	if ((flags & ZEND_ACC_FINAL) && (flags & ZEND_ACC_PRIVATE)) {
-		zend_error_noreturn(E_COMPILE_ERROR, "Property cannot be both final and private");
+		zend_error_unwind(E_COMPILE_ERROR, "Property cannot be both final and private");
+		return FAILURE;
 	}
 
 	if (ce->ce_flags & ZEND_ACC_INTERFACE) {
 		if (flags & ZEND_ACC_FINAL) {
-			zend_error_noreturn(E_COMPILE_ERROR, "Property in interface cannot be final");
+			zend_error_unwind(E_COMPILE_ERROR, "Property in interface cannot be final");
+			return FAILURE;
 		}
 		if (flags & (ZEND_ACC_PROTECTED|ZEND_ACC_PRIVATE)) {
-			zend_error_noreturn(E_COMPILE_ERROR, "Property in interface cannot be protected or private");
+			zend_error_unwind(E_COMPILE_ERROR, "Property in interface cannot be protected or private");
+			return FAILURE;
 		}
 		if (flags & ZEND_ACC_ABSTRACT) {
-			zend_error_noreturn(E_COMPILE_ERROR,
+			zend_error_unwind(E_COMPILE_ERROR,
 				"Property in interface cannot be explicitly abstract. "
 				"All interface members are implicitly abstract");
+			return FAILURE;
 		}
 		flags |= ZEND_ACC_ABSTRACT;
 	}
@@ -9817,12 +9858,14 @@ static void zend_compile_prop_decl(zend_ast *ast, zend_ast *type_ast, uint32_t f
 
 		if (!hooks_ast) {
 			if (ce->ce_flags & ZEND_ACC_INTERFACE) {
-				zend_error_noreturn(E_COMPILE_ERROR,
+				zend_error_unwind(E_COMPILE_ERROR,
 					"Interfaces may only include hooked properties");
+				return FAILURE;
 			}
 			if (flags & ZEND_ACC_ABSTRACT) {
-				zend_error_noreturn(E_COMPILE_ERROR,
+				zend_error_unwind(E_COMPILE_ERROR,
 					"Only hooked properties may be declared abstract");
+				return FAILURE;
 			}
 		}
 		if ((flags & ZEND_ACC_ABSTRACT)) {
@@ -9831,14 +9874,15 @@ static void zend_compile_prop_decl(zend_ast *ast, zend_ast *type_ast, uint32_t f
 
 		if (type_ast) {
 			if (zend_compile_typename(&type, type_ast) == FAILURE) {
-				zend_compile_error_bailout();
+				return FAILURE;
 			}
 
 			if (ZEND_TYPE_FULL_MASK(type) & (MAY_BE_VOID|MAY_BE_NEVER|MAY_BE_CALLABLE)) {
 				zend_string *str = zend_type_to_string(type);
-				zend_error_noreturn(E_COMPILE_ERROR,
+				zend_error_unwind(E_COMPILE_ERROR,
 					"Property %pS::$%pS cannot have type %pS",
 					ce->name, name, str);
+				return FAILURE;
 			}
 		}
 
@@ -9848,8 +9892,9 @@ static void zend_compile_prop_decl(zend_ast *ast, zend_ast *type_ast, uint32_t f
 		}
 
 		if (zend_hash_exists(&ce->properties_info, name)) {
-			zend_error_noreturn(E_COMPILE_ERROR, "Cannot redeclare %pS::$%pS",
+			zend_error_unwind(E_COMPILE_ERROR, "Cannot redeclare %pS::$%pS",
 				ce->name, name);
+			return FAILURE;
 		}
 
 		if (*value_ast_ptr) {
@@ -9862,15 +9907,17 @@ static void zend_compile_prop_decl(zend_ast *ast, zend_ast *type_ast, uint32_t f
 					ZEND_TYPE_FULL_MASK(type) |= MAY_BE_NULL;
 					zend_string *nullable_str = zend_type_to_string(type);
 
-					zend_error_noreturn(E_COMPILE_ERROR,
+					zend_error_unwind(E_COMPILE_ERROR,
 						"Default value for property of type %pS may not be null. "
 						"Use the nullable type %pS to allow null default value",
 						str, nullable_str);
+					return FAILURE;
 				} else {
-					zend_error_noreturn(E_COMPILE_ERROR,
+					zend_error_unwind(E_COMPILE_ERROR,
 						"Cannot use %s as default value for property %pS::$%pS of type %pS",
 						zend_zval_value_name(&value_zv),
 						ce->name, name, str);
+					return FAILURE;
 				}
 			}
 		} else if (!ZEND_TYPE_IS_SET(type) && !hooks_ast) {
@@ -9885,24 +9932,30 @@ static void zend_compile_prop_decl(zend_ast *ast, zend_ast *type_ast, uint32_t f
 
 		if (flags & ZEND_ACC_READONLY) {
 			if (!ZEND_TYPE_IS_SET(type)) {
-				zend_error_noreturn(E_COMPILE_ERROR, "Readonly property %pS::$%pS must have type",
+				zend_error_unwind(E_COMPILE_ERROR, "Readonly property %pS::$%pS must have type",
 					ce->name, name);
+				return FAILURE;
 			}
 			if (flags & ZEND_ACC_STATIC) {
-				zend_error_noreturn(E_COMPILE_ERROR,
+				zend_error_unwind(E_COMPILE_ERROR,
 					"Static property %pS::$%pS cannot be readonly",
 					ce->name, name);
+				return FAILURE;
 			}
 		}
 
 		info = zend_declare_typed_property(ce, name, &value_zv, flags, doc_comment, type);
 
 		if (hooks_ast) {
-			zend_compile_property_hooks(info, name, type_ast, zend_ast_get_list(hooks_ast));
+			if (zend_compile_property_hooks(info, name, type_ast, zend_ast_get_list(hooks_ast)) == FAILURE) {
+				return FAILURE;
+			}
 		}
 
 		if (attr_ast) {
-			zend_compile_attributes(&info->attributes, attr_ast, 0, ZEND_ATTRIBUTE_TARGET_PROPERTY, 0);
+			if (zend_compile_attributes(&info->attributes, attr_ast, 0, ZEND_ATTRIBUTE_TARGET_PROPERTY, 0) == FAILURE) {
+				return FAILURE;
+			}
 
 			const zend_attribute *override_attribute = zend_get_attribute_str(info->attributes, "override", sizeof("override")-1);
 			if (override_attribute) {
@@ -9912,30 +9965,36 @@ static void zend_compile_prop_decl(zend_ast *ast, zend_ast *type_ast, uint32_t f
 
 		CG(context).active_property_info_name = old_active_property_info_name;
 	}
+
+	return SUCCESS;
 }
 /* }}} */
 
-static void zend_compile_prop_group(const zend_ast *ast) /* {{{ */
+ZEND_ATTRIBUTE_NODISCARD static zend_result zend_compile_prop_group(const zend_ast *ast) /* {{{ */
 {
 	zend_ast *type_ast = ast->child[0];
 	zend_ast *prop_ast = ast->child[1];
 	zend_ast *attr_ast = ast->child[2];
 
-	zend_compile_prop_decl(prop_ast, type_ast, ast->attr, attr_ast);
+	return zend_compile_prop_decl(prop_ast, type_ast, ast->attr, attr_ast);
 }
 /* }}} */
 
-static void zend_check_trait_alias_modifiers(uint32_t attr) /* {{{ */
+ZEND_ATTRIBUTE_NODISCARD static zend_result zend_check_trait_alias_modifiers(uint32_t attr) /* {{{ */
 {
 	if (attr & ZEND_ACC_STATIC) {
-		zend_error_noreturn(E_COMPILE_ERROR, "Cannot use \"static\" as method modifier in trait alias");
+		zend_error_unwind(E_COMPILE_ERROR, "Cannot use \"static\" as method modifier in trait alias");
+		return FAILURE;
 	} else if (attr & ZEND_ACC_ABSTRACT) {
-		zend_error_noreturn(E_COMPILE_ERROR, "Cannot use \"abstract\" as method modifier in trait alias");
+		zend_error_unwind(E_COMPILE_ERROR, "Cannot use \"abstract\" as method modifier in trait alias");
+		return FAILURE;
 	}
+
+	return SUCCESS;
 }
 /* }}} */
 
-static void zend_compile_class_const_decl(zend_ast *ast, uint32_t flags, zend_ast *attr_ast, zend_ast *type_ast)
+ZEND_ATTRIBUTE_NODISCARD static zend_result zend_compile_class_const_decl(zend_ast *ast, uint32_t flags, zend_ast *attr_ast, zend_ast *type_ast)
 {
 	const zend_ast_list *list = zend_ast_get_list(ast);
 	zend_class_entry *ce = CG(active_class_entry);
@@ -9954,7 +10013,7 @@ static void zend_compile_class_const_decl(zend_ast *ast, uint32_t flags, zend_as
 
 		if (type_ast) {
 			if (zend_compile_typename(&type, type_ast) == FAILURE) {
-				zend_compile_error_bailout();
+				return FAILURE;
 			}
 
 			uint32_t type_mask = ZEND_TYPE_PURE_MASK(type);
@@ -9962,16 +10021,18 @@ static void zend_compile_class_const_decl(zend_ast *ast, uint32_t flags, zend_as
 			if (type_mask != MAY_BE_ANY && (type_mask & (MAY_BE_CALLABLE|MAY_BE_VOID|MAY_BE_NEVER))) {
 				zend_string *type_str = zend_type_to_string(type);
 
-				zend_error_noreturn(E_COMPILE_ERROR, "Class constant %pS::%pS cannot have type %pS",
+				zend_error_unwind(E_COMPILE_ERROR, "Class constant %pS::%pS cannot have type %pS",
 					ce->name, name, type_str);
+				return FAILURE;
 			}
 		}
 
 		if (UNEXPECTED((flags & ZEND_ACC_PRIVATE) && (flags & ZEND_ACC_FINAL))) {
-			zend_error_noreturn(
+			zend_error_unwind(
 				E_COMPILE_ERROR, "Private constant %pS::%pS cannot be final as it is not visible to other classes",
 				ce->name, name
 			);
+			return FAILURE;
 		}
 
 		zend_const_expr_to_zval(&value_zv, value_ast_ptr, /* allow_dynamic */ false);
@@ -9979,14 +10040,17 @@ static void zend_compile_class_const_decl(zend_ast *ast, uint32_t flags, zend_as
 		if (Z_TYPE(value_zv) != IS_CONSTANT_AST && ZEND_TYPE_IS_SET(type) && !zend_is_valid_default_value(type, &value_zv)) {
 			zend_string *type_str = zend_type_to_string(type);
 
-			zend_error_noreturn(E_COMPILE_ERROR, "Cannot use %s as value for class constant %pS::%pS of type %pS",
+			zend_error_unwind(E_COMPILE_ERROR, "Cannot use %s as value for class constant %pS::%pS of type %pS",
 				zend_zval_type_name(&value_zv), ce->name, name, type_str);
+			return FAILURE;
 		}
 
 		c = zend_declare_typed_class_constant(ce, name, &value_zv, flags, doc_comment, type);
 
 		if (attr_ast) {
-			zend_compile_attributes(&c->attributes, attr_ast, 0, ZEND_ATTRIBUTE_TARGET_CLASS_CONST, 0);
+			if (zend_compile_attributes(&c->attributes, attr_ast, 0, ZEND_ATTRIBUTE_TARGET_CLASS_CONST, 0) == FAILURE) {
+				return FAILURE;
+			}
 
 			const zend_attribute *deprecated = zend_get_attribute_str(c->attributes, "deprecated", sizeof("deprecated")-1);
 
@@ -10008,19 +10072,21 @@ static void zend_compile_class_const_decl(zend_ast *ast, uint32_t flags, zend_as
 			}
 		}
 	}
+
+	return SUCCESS;
 }
 
-static void zend_compile_class_const_group(const zend_ast *ast) /* {{{ */
+ZEND_ATTRIBUTE_NODISCARD static zend_result zend_compile_class_const_group(const zend_ast *ast) /* {{{ */
 {
 	zend_ast *const_ast = ast->child[0];
 	zend_ast *attr_ast = ast->child[1];
 	zend_ast *type_ast = ast->child[2];
 
-	zend_compile_class_const_decl(const_ast, ast->attr, attr_ast, type_ast);
+	return zend_compile_class_const_decl(const_ast, ast->attr, attr_ast, type_ast);
 }
 /* }}} */
 
-static void zend_compile_method_ref(const zend_ast *ast, zend_trait_method_reference *method_ref) /* {{{ */
+ZEND_ATTRIBUTE_NODISCARD static zend_result zend_compile_method_ref(const zend_ast *ast, zend_trait_method_reference *method_ref) /* {{{ */
 {
 	zend_ast *class_ast = ast->child[0];
 	zend_ast *method_ast = ast->child[1];
@@ -10030,15 +10096,17 @@ static void zend_compile_method_ref(const zend_ast *ast, zend_trait_method_refer
 	if (class_ast) {
 		method_ref->class_name = zend_resolve_const_class_name_reference(class_ast, "trait name");
 		if (!method_ref->class_name) {
-			zend_compile_error_bailout();
+			return FAILURE;
 		}
 	} else {
 		method_ref->class_name = NULL;
 	}
+
+	return SUCCESS;
 }
 /* }}} */
 
-static void zend_compile_trait_precedence(const zend_ast *ast) /* {{{ */
+ZEND_ATTRIBUTE_NODISCARD static zend_result zend_compile_trait_precedence(const zend_ast *ast) /* {{{ */
 {
 	const zend_ast *method_ref_ast = ast->child[0];
 	zend_ast *insteadof_ast = ast->child[1];
@@ -10046,7 +10114,9 @@ static void zend_compile_trait_precedence(const zend_ast *ast) /* {{{ */
 	uint32_t i;
 
 	zend_trait_precedence *precedence = emalloc(sizeof(zend_trait_precedence) + (insteadof_list->children - 1) * sizeof(zend_string*));
-	zend_compile_method_ref(method_ref_ast, &precedence->trait_method);
+	if (zend_compile_method_ref(method_ref_ast, &precedence->trait_method) == FAILURE) {
+		return FAILURE;
+	}
 	precedence->num_excludes = insteadof_list->children;
 
 	for (i = 0; i < insteadof_list->children; ++i) {
@@ -10054,15 +10124,17 @@ static void zend_compile_trait_precedence(const zend_ast *ast) /* {{{ */
 		precedence->exclude_class_names[i] =
 			zend_resolve_const_class_name_reference(name_ast, "trait name");
 		if (!precedence->exclude_class_names[i]) {
-			zend_compile_error_bailout();
+			return FAILURE;
 		}
 	}
 
 	zend_add_to_list(&CG(active_class_entry)->trait_precedences, precedence);
+
+	return SUCCESS;
 }
 /* }}} */
 
-static void zend_compile_trait_alias(const zend_ast *ast) /* {{{ */
+ZEND_ATTRIBUTE_NODISCARD static zend_result zend_compile_trait_alias(const zend_ast *ast) /* {{{ */
 {
 	const zend_ast *method_ref_ast = ast->child[0];
 	zend_ast *alias_ast = ast->child[1];
@@ -10070,10 +10142,14 @@ static void zend_compile_trait_alias(const zend_ast *ast) /* {{{ */
 
 	zend_trait_alias *alias;
 
-	zend_check_trait_alias_modifiers(modifiers);
+	if (zend_check_trait_alias_modifiers(modifiers) == FAILURE) {
+		return FAILURE;
+	}
 
 	alias = emalloc(sizeof(zend_trait_alias));
-	zend_compile_method_ref(method_ref_ast, &alias->trait_method);
+	if (zend_compile_method_ref(method_ref_ast, &alias->trait_method) == FAILURE) {
+		return FAILURE;
+	}
 	alias->modifiers = modifiers;
 
 	if (alias_ast) {
@@ -10083,10 +10159,12 @@ static void zend_compile_trait_alias(const zend_ast *ast) /* {{{ */
 	}
 
 	zend_add_to_list(&CG(active_class_entry)->trait_aliases, alias);
+
+	return SUCCESS;
 }
 /* }}} */
 
-static void zend_compile_use_trait(const zend_ast *ast) /* {{{ */
+ZEND_ATTRIBUTE_NODISCARD static zend_result zend_compile_use_trait(const zend_ast *ast) /* {{{ */
 {
 	const zend_ast_list *traits = zend_ast_get_list(ast->child[0]);
 	zend_ast_list *adaptations = ast->child[1] ? zend_ast_get_list(ast->child[1]) : NULL;
@@ -10100,39 +10178,46 @@ static void zend_compile_use_trait(const zend_ast *ast) /* {{{ */
 
 		if (ce->ce_flags & ZEND_ACC_INTERFACE) {
 			zend_string *name = zend_ast_get_str(trait_ast);
-			zend_error_noreturn(E_COMPILE_ERROR, "Cannot use traits inside of interfaces. "
+			zend_error_unwind(E_COMPILE_ERROR, "Cannot use traits inside of interfaces. "
 				"%pS is used in %pS", name, ce->name);
+			return FAILURE;
 		}
 
 		ce->trait_names[ce->num_traits].name =
 			zend_resolve_const_class_name_reference(trait_ast, "trait name");
 		if (!ce->trait_names[ce->num_traits].name) {
-			zend_compile_error_bailout();
+			return FAILURE;
 		}
 		ce->trait_names[ce->num_traits].lc_name = zend_string_tolower(ce->trait_names[ce->num_traits].name);
 		ce->num_traits++;
 	}
 
 	if (!adaptations) {
-		return;
+		return SUCCESS;
 	}
 
 	for (i = 0; i < adaptations->children; ++i) {
 		const zend_ast *adaptation_ast = adaptations->child[i];
 		switch (adaptation_ast->kind) {
 			case ZEND_AST_TRAIT_PRECEDENCE:
-				zend_compile_trait_precedence(adaptation_ast);
+				if (zend_compile_trait_precedence(adaptation_ast) == FAILURE) {
+					return FAILURE;
+				}
 				break;
 			case ZEND_AST_TRAIT_ALIAS:
-				zend_compile_trait_alias(adaptation_ast);
+				if (zend_compile_trait_alias(adaptation_ast) == FAILURE) {
+					return FAILURE;
+				}
 				break;
 			default: ZEND_UNREACHABLE();
 		}
 	}
+
+	return SUCCESS;
 }
 /* }}} */
 
-static void zend_compile_implements(zend_ast *ast) /* {{{ */
+ZEND_ATTRIBUTE_NODISCARD static zend_result zend_compile_implements(zend_ast *ast) /* {{{ */
 {
 	const zend_ast_list *list = zend_ast_get_list(ast);
 	zend_class_entry *ce = CG(active_class_entry);
@@ -10146,13 +10231,15 @@ static void zend_compile_implements(zend_ast *ast) /* {{{ */
 		interface_names[i].name =
 			zend_resolve_const_class_name_reference(class_ast, "interface name");
 		if (!interface_names[i].name) {
-			zend_compile_error_bailout();
+			return FAILURE;
 		}
 		interface_names[i].lc_name = zend_string_tolower(interface_names[i].name);
 	}
 
 	ce->num_interfaces = list->children;
 	ce->interface_names = interface_names;
+
+	return SUCCESS;
 }
 /* }}} */
 
@@ -10180,19 +10267,20 @@ static zend_string *zend_generate_anon_class_name(const zend_ast_decl *decl)
 	return zend_new_interned_string(result);
 }
 
-static void zend_compile_enum_backing_type(zend_class_entry *ce, zend_ast *enum_backing_type_ast)
+ZEND_ATTRIBUTE_NODISCARD static zend_result zend_compile_enum_backing_type(zend_class_entry *ce, zend_ast *enum_backing_type_ast)
 {
 	ZEND_ASSERT(ce->ce_flags & ZEND_ACC_ENUM);
 	zend_type type;
 	if (zend_compile_typename(&type, enum_backing_type_ast) == FAILURE) {
-		zend_compile_error_bailout();
+		return FAILURE;
 	}
 	uint32_t type_mask = ZEND_TYPE_PURE_MASK(type);
 	if (ZEND_TYPE_IS_COMPLEX(type) || (type_mask != MAY_BE_LONG && type_mask != MAY_BE_STRING)) {
 		zend_string *type_string = zend_type_to_string(type);
-		zend_error_noreturn(E_COMPILE_ERROR,
+		zend_error_unwind(E_COMPILE_ERROR,
 			"Enum backing type must be int or string, %pS given",
 			type_string);
+		return FAILURE;
 	}
 	if (type_mask == MAY_BE_LONG) {
 		ce->enum_backing_type = IS_LONG;
@@ -10201,9 +10289,11 @@ static void zend_compile_enum_backing_type(zend_class_entry *ce, zend_ast *enum_
 		ce->enum_backing_type = IS_STRING;
 	}
 	zend_type_release(type, 0);
+
+	return SUCCESS;
 }
 
-static void zend_compile_class_decl(znode *result, const zend_ast *ast, bool toplevel) /* {{{ */
+ZEND_ATTRIBUTE_NODISCARD static zend_result zend_compile_class_decl(znode *result, const zend_ast *ast, bool toplevel) /* {{{ */
 {
 	const zend_ast_decl *decl = (const zend_ast_decl *) ast;
 	zend_ast *extends_ast = decl->child[0];
@@ -10220,7 +10310,8 @@ static void zend_compile_class_decl(znode *result, const zend_ast *ast, bool top
 		zend_string *unqualified_name = decl->name;
 
 		if (CG(active_class_entry)) {
-			zend_error_noreturn(E_COMPILE_ERROR, "Class declarations may not be nested");
+			zend_error_unwind(E_COMPILE_ERROR, "Class declarations may not be nested");
+			return FAILURE;
 		}
 
 		const char *type = "a class name";
@@ -10232,7 +10323,7 @@ static void zend_compile_class_decl(znode *result, const zend_ast *ast, bool top
 			type = "a trait name";
 		}
 		if (zend_assert_valid_class_name(unqualified_name, type) == FAILURE) {
-			zend_compile_error_bailout();
+			return FAILURE;
 		}
 		name = zend_prefix_with_ns(unqualified_name);
 		name = zend_new_interned_string(name);
@@ -10242,8 +10333,9 @@ static void zend_compile_class_decl(znode *result, const zend_ast *ast, bool top
 			zend_string *import_name =
 				zend_hash_find_ptr_lc(FC(imports), unqualified_name);
 			if (import_name && !zend_string_equals_ci(lcname, import_name)) {
-				zend_error_noreturn(E_COMPILE_ERROR, "Cannot redeclare class %pS "
+				zend_error_unwind(E_COMPILE_ERROR, "Cannot redeclare class %pS "
 						"(previously declared as local import)", name);
+				return FAILURE;
 			}
 		}
 
@@ -10257,7 +10349,7 @@ static void zend_compile_class_decl(znode *result, const zend_ast *ast, bool top
 			zend_tmp_string_release(lcname);
 			name = zend_generate_anon_class_name(decl);
 			if (!name) {
-				zend_compile_error_bailout();
+				return FAILURE;
 			}
 			lcname = zend_string_tolower(name);
 		} while (zend_hash_exists(CG(class_table), lcname));
@@ -10295,23 +10387,29 @@ static void zend_compile_class_decl(znode *result, const zend_ast *ast, bool top
 		ce->parent_name =
 			zend_resolve_const_class_name_reference(extends_ast, "class name");
 		if (!ce->parent_name) {
-			zend_compile_error_bailout();
+			return FAILURE;
 		}
 	}
 
 	CG(active_class_entry) = ce;
 
 	if (decl->child[3]) {
-		zend_compile_attributes(&ce->attributes, decl->child[3], 0, ZEND_ATTRIBUTE_TARGET_CLASS, 0);
+		if (zend_compile_attributes(&ce->attributes, decl->child[3], 0, ZEND_ATTRIBUTE_TARGET_CLASS, 0) == FAILURE) {
+			return FAILURE;
+		}
 	}
 
 	if (implements_ast) {
-		zend_compile_implements(implements_ast);
+		if (zend_compile_implements(implements_ast) == FAILURE) {
+			return FAILURE;
+		}
 	}
 
 	if (ce->ce_flags & ZEND_ACC_ENUM) {
 		if (enum_backing_type_ast != NULL) {
-			zend_compile_enum_backing_type(ce, enum_backing_type_ast);
+			if (zend_compile_enum_backing_type(ce, enum_backing_type_ast) == FAILURE) {
+				return FAILURE;
+			}
 		}
 		zend_enum_add_interfaces(ce);
 		zend_enum_register_props(ce);
@@ -10348,7 +10446,7 @@ static void zend_compile_class_decl(znode *result, const zend_ast *ast, bool top
 				 && !zend_compile_ignore_class(parent_ce, ce->info.user.filename)) {
 					if (zend_try_early_bind(ce, parent_ce, lcname, NULL)) {
 						zend_string_release(lcname);
-						return;
+						return SUCCESS;
 					}
 				}
 			} else if (EXPECTED(zend_hash_add_ptr(CG(class_table), lcname, ce) != NULL)) {
@@ -10357,7 +10455,7 @@ static void zend_compile_class_decl(znode *result, const zend_ast *ast, bool top
 				zend_inheritance_check_override(ce);
 				ce->ce_flags |= ZEND_ACC_LINKED;
 				zend_observer_class_linked_notify(ce, lcname);
-				return;
+				return SUCCESS;
 			} else {
 				goto link_unbound;
 			}
@@ -10394,8 +10492,9 @@ link_unbound:
 		zend_make_var_result(result, opline);
 		if (!zend_hash_add_ptr(CG(class_table), lcname, ce)) {
 			/* We checked above that the class name is not used. This really shouldn't happen. */
-			zend_error_noreturn(E_CORE_ERROR,
+			zend_error_unwind(E_CORE_ERROR,
 				"Runtime definition key collision for %pS. This is a bug", name);
+			return FAILURE;
 		}
 	} else {
 		/* Generate RTD keys until we find one that isn't in use yet. */
@@ -10427,14 +10526,17 @@ link_unbound:
 			opline->result.opline_num = -1;
 		}
 	}
+
+	return SUCCESS;
 }
 /* }}} */
 
-static void zend_compile_enum_case(zend_ast *ast)
+ZEND_ATTRIBUTE_NODISCARD static zend_result zend_compile_enum_case(zend_ast *ast)
 {
 	zend_class_entry *enum_class = CG(active_class_entry);
 	if (!(enum_class->ce_flags & ZEND_ACC_ENUM)) {
-		zend_error_noreturn(E_COMPILE_ERROR, "Case can only be used in enums");
+		zend_error_unwind(E_COMPILE_ERROR, "Case can only be used in enums");
+		return FAILURE;
 	}
 
 	zend_string *enum_case_name = zval_make_interned_string(zend_ast_get_zval(ast->child[0]));
@@ -10457,13 +10559,15 @@ static void zend_compile_enum_case(zend_ast *ast)
 	// Remove case_value_ast from the original AST to avoid freeing it, as it will be freed by zend_const_expr_to_zval
 	ast->child[1] = NULL;
 	if (enum_class->enum_backing_type != IS_UNDEF && case_value_ast == NULL) {
-		zend_error_noreturn(E_COMPILE_ERROR, "Case %pS of backed enum %pS must have a value",
+		zend_error_unwind(E_COMPILE_ERROR, "Case %pS of backed enum %pS must have a value",
 			enum_case_name,
 			enum_class_name);
+		return FAILURE;
 	} else if (enum_class->enum_backing_type == IS_UNDEF && case_value_ast != NULL) {
-		zend_error_noreturn(E_COMPILE_ERROR, "Case %pS of non-backed enum %pS must not have a value",
+		zend_error_unwind(E_COMPILE_ERROR, "Case %pS of non-backed enum %pS must not have a value",
 			enum_case_name,
 			enum_class_name);
+		return FAILURE;
 	}
 
 	zend_ast *const_enum_init_ast = zend_ast_create(ZEND_AST_CONST_ENUM_INIT,
@@ -10485,7 +10589,9 @@ static void zend_compile_enum_case(zend_ast *ast)
 
 	zend_ast *attr_ast = ast->child[3];
 	if (attr_ast) {
-		zend_compile_attributes(&c->attributes, attr_ast, 0, ZEND_ATTRIBUTE_TARGET_CLASS_CONST, 0);
+		if (zend_compile_attributes(&c->attributes, attr_ast, 0, ZEND_ATTRIBUTE_TARGET_CLASS_CONST, 0) == FAILURE) {
+			return FAILURE;
+		}
 
 		zend_attribute *deprecated = zend_get_attribute_str(c->attributes, "deprecated", sizeof("deprecated")-1);
 
@@ -10503,6 +10609,8 @@ static void zend_compile_enum_case(zend_ast *ast)
 			enum_class->ce_flags &= ~ZEND_ACC_CONSTANTS_UPDATED;
 		}
 	}
+
+	return SUCCESS;
 }
 
 static HashTable *zend_get_import_ht(uint32_t type) /* {{{ */
@@ -10744,7 +10852,9 @@ static void zend_compile_const_decl(zend_ast *ast) /* {{{ */
 	HashTable **attributes = &CG(active_op_array)->attributes;
 	ZEND_ASSERT(!CG(active_op_array)->function_name);
 	uint32_t offset = *attributes ? zend_hash_num_elements(*attributes) : 0;
-	zend_compile_attributes(attributes, list->child[1], offset, ZEND_ATTRIBUTE_TARGET_CONST, 0);
+	if (zend_compile_attributes(attributes, list->child[1], offset, ZEND_ATTRIBUTE_TARGET_CONST, 0) == FAILURE) {
+		zend_compile_error_bailout();
+	}
 
 	ZEND_ASSERT(last_op != NULL);
 	last_op->opcode = ZEND_DECLARE_ATTRIBUTED_CONST;
@@ -12743,7 +12853,9 @@ void zend_compile_top_stmt(zend_ast *ast) /* {{{ */
 		CG(zend_lineno) = ((zend_ast_decl *) ast)->end_lineno;
 	} else if (ast->kind == ZEND_AST_CLASS) {
 		CG(zend_lineno) = ast->lineno;
-		zend_compile_class_decl(NULL, ast, true);
+		if (zend_compile_class_decl(NULL, ast, true) == FAILURE) {
+			zend_compile_error_bailout();
+		}
 		CG(zend_lineno) = ((zend_ast_decl *) ast)->end_lineno;
 	} else {
 		zend_compile_stmt(ast);
@@ -12824,19 +12936,29 @@ static void zend_compile_stmt(zend_ast *ast) /* {{{ */
 			zend_compile_func_decl(NULL, ast, FUNC_DECL_LEVEL_NESTED);
 			break;
 		case ZEND_AST_ENUM_CASE:
-			zend_compile_enum_case(ast);
+			if (zend_compile_enum_case(ast) == FAILURE) {
+				zend_compile_error_bailout();
+			}
 			break;
 		case ZEND_AST_PROP_GROUP:
-			zend_compile_prop_group(ast);
+			if (zend_compile_prop_group(ast) == FAILURE) {
+				zend_compile_error_bailout();
+			}
 			break;
 		case ZEND_AST_CLASS_CONST_GROUP:
-			zend_compile_class_const_group(ast);
+			if (zend_compile_class_const_group(ast) == FAILURE) {
+				zend_compile_error_bailout();
+			}
 			break;
 		case ZEND_AST_USE_TRAIT:
-			zend_compile_use_trait(ast);
+			if (zend_compile_use_trait(ast) == FAILURE) {
+				zend_compile_error_bailout();
+			}
 			break;
 		case ZEND_AST_CLASS:
-			zend_compile_class_decl(NULL, ast, false);
+			if (zend_compile_class_decl(NULL, ast, false) == FAILURE) {
+				zend_compile_error_bailout();
+			}
 			break;
 		case ZEND_AST_GROUP_USE:
 			zend_compile_group_use(ast);
